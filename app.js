@@ -7,15 +7,45 @@ const { exec } = require('child_process');
 
 const logger = require('./logger');
 const authMiddleware = require('./auth');
+const ipWhitelistMiddleware = require('./ipWhitelist');
 
 const app = express();
 app.use(express.json());
+
+// ===== MIDDLEWARE =====
+// IP whitelist check (runs first, before auth)
+app.use(ipWhitelistMiddleware());
+
+// Sanitize sensitive data from request body
+function sanitizeBody(body) {
+  if (!body || typeof body !== 'object') return body;
+  
+  const sensitiveKeys = ['password', 'new_master_password', 'token', 'secret', 'api_key', 'apiKey'];
+  const sanitized = JSON.parse(JSON.stringify(body));
+  
+  for (const key in sanitized) {
+    if (sensitiveKeys.some(sensitive => key.toLowerCase().includes(sensitive.toLowerCase()))) {
+      sanitized[key] = '***REDACTED***';
+    }
+  }
+  
+  return sanitized;
+}
+
+// Request logging middleware
+app.use((req, res, next) => {
+  const ip = req.headers['x-forwarded-for'] || req.connection.remoteAddress || req.socket.remoteAddress || req.ip;
+  const sanitizedBody = sanitizeBody(req.body);
+  logger.info({ ip, method: req.method, endpoint: req.path, body: sanitizedBody }, "Request received");
+  next();
+});
 
 // ===== CONFIG =====
 const DB_CONFIG = {
   host: process.env.DB_HOST,
   user: process.env.DB_USER,
-  password: process.env.DB_PASS
+  password: process.env.DB_PASS,
+  port: process.env.DB_PORT || 3306
 };
 
 const MY_CNF_PATH = process.env.MY_CNF_PATH;
@@ -39,11 +69,9 @@ async function updateConfigWritable(enableWritable) {
   if (enableWritable) {
     content = content
       .replace(/^\s*read_only\s*=.*$/gm, '# read_only disabled');
-      //.replace(/^\s*super_read_only\s*=.*$/gm, '# super_read_only disabled');
   } else {
     // enforce read_only
     content = content.replace(/^\s*#?\s*read_only\s*=.*$/gm, 'read_only = 1');
-    //content = content.replace(/^\s*#?\s*super_read_only\s*=.*$/gm, 'super_read_only = 1');
   }
 
   await fs.writeFile(MY_CNF_PATH, content);
@@ -79,20 +107,30 @@ async function promoteDB() {
 
 // ===== DEMOTE =====
 async function demoteDB(newMaster) {
+  const port = newMaster.new_master_port || '3306';
+  const gtidPosition = newMaster.master_gtid_position || 'slave_pos';
   const conn = await mysql.createConnection(DB_CONFIG);
 
   try {
+    // sanity check: must be master
+    const [slaveStatus] = await conn.query("SHOW SLAVE STATUS");
+    if (slaveStatus.length) {
+      throw new Error("Node is already a replica (has SLAVE STATUS)");
+    }
+
     await conn.query("SET GLOBAL read_only = 1");
 
     await conn.query("STOP SLAVE");
+    await conn.query("RESET MASTER");
     await conn.query("RESET SLAVE ALL");
 
     await conn.query(`
       CHANGE MASTER TO
-        MASTER_HOST='${newMaster.host}',
-        MASTER_USER='${newMaster.user}',
-        MASTER_PASSWORD='${newMaster.password}',
-        MASTER_USE_GTID=slave_pos
+        MASTER_HOST='${newMaster.new_master_host}',
+        MASTER_PORT=${port},
+        MASTER_USER='${newMaster.new_master_user}',
+        MASTER_PASSWORD='${newMaster.new_master_password}',
+        MASTER_USE_GTID=${gtidPosition}
     `);
 
     await conn.query("START SLAVE");
@@ -105,16 +143,19 @@ async function demoteDB(newMaster) {
   }
 }
 
-// ===== GET LATEST GTID =====
-async function getLatestGTID() {
+// ===== GET NODE STATUS =====
+async function getNodeStatus() {
   const conn = await mysql.createConnection(DB_CONFIG);
 
   try {
-    const [rows] = await conn.query("SHOW MASTER STATUS");
-    if (!rows.length) {
-      throw new Error("Unable to retrieve master status");
+    const [slaveStatus] = await conn.query("SHOW SLAVE STATUS");
+    
+    if (slaveStatus.length) {
+      return { role: "slave", slaveStatus: slaveStatus[0] };
+    } else {
+      const [masterStatus] = await conn.query("SHOW MASTER STATUS");
+      return { role: "master", masterStatus: masterStatus[0] };
     }
-    return rows[0].Executed_Gtid_Set;
 
   } finally {
     await conn.end();
@@ -130,14 +171,15 @@ app.post('/admin/db/promote', authMiddleware, async (req, res) => {
   }
 
   inProgress = true;
-  logger.info("Promote requested");
+  const ip = req.headers['x-forwarded-for'] || req.connection.remoteAddress || req.socket.remoteAddress || req.ip;
+  logger.info({ ip, endpoint: req.path }, "Promote requested");
 
   try {
-    await updateConfigWritable(true);
-    logger.info("Config set to writable");
+    // await updateConfigWritable(true);
+    // logger.info("DB config set to writable");
 
-    await restartDB();
-    logger.info("DB restarted");
+    // await restartDB();
+    // logger.info("DB restarted");
 
     const status = await promoteDB();
     logger.info({ status }, "Promote success");
@@ -145,8 +187,13 @@ app.post('/admin/db/promote', authMiddleware, async (req, res) => {
     res.json({ success: true, status });
 
   } catch (err) {
-    logger.error({ err }, "Promote failed");
-    res.status(500).json({ error: err.toString() });
+    if (err.message && err.message.includes("Node is not a replica")) {
+      logger.info("Node is already a master");
+      res.json({ success: true, message: "Already primary" });
+    } else {
+      logger.error({ err }, "Promote failed");
+      res.status(500).json({ error: err.toString() });
+    }
 
   } finally {
     inProgress = false;
@@ -159,55 +206,69 @@ app.post('/admin/db/demote', authMiddleware, async (req, res) => {
     return res.status(409).json({ error: 'Operation in progress' });
   }
 
-  const { host, user, password } = req.body;
+  const {
+    new_master_host,
+    new_master_port,
+    new_master_user,
+    new_master_password,
+    master_gtid_position
+  } = req.body;
 
-  if (!host || !user || !password) {
+  if (!new_master_host || !new_master_user || !new_master_password) {
     return res.status(400).json({
       error: "Missing new master connection info"
     });
   }
 
   inProgress = true;
-  logger.info("Demote requested");
+  const ip = req.headers['x-forwarded-for'] || req.connection.remoteAddress || req.socket.remoteAddress || req.ip;
+  logger.info({ ip, endpoint: req.path }, "Demote requested");
 
   try {
-    await updateConfigWritable(false);
-    logger.info("Config set to read_only");
+    // await updateConfigWritable(false);
+    // logger.info("DB config set to read_only");
 
-    await restartDB();
-    logger.info("DB restarted");
+    // await restartDB();
+    // logger.info("DB restarted");
 
-    const status = await demoteDB({ host, user, password });
+    const status = await demoteDB(req.body);
     logger.info({ status }, "Demote success");
 
     res.json({ success: true, status });
 
   } catch (err) {
-    logger.error({ err }, "Demote failed");
-    res.status(500).json({ error: err.toString() });
+    if (err.message && err.message.includes("Node is already a replica")) {
+      logger.info("Node is already a replica");
+      res.json({ success: true, message: "Already replica" });
+    } else {
+      logger.error({ err }, "Demote failed");
+      res.status(500).json({ error: err.toString() });
+    }
 
   } finally {
     inProgress = false;
   }
 });
 
-// 📊 GET LATEST GTID
-app.get('/admin/db/latest-gtid', authMiddleware, async (req, res) => {
-  logger.info("Get latest GTID requested");
+// 📍 GET NODE STATUS
+app.get('/admin/db/node-status', authMiddleware, async (req, res) => {
+  const ip = req.headers['x-forwarded-for'] || req.connection.remoteAddress || req.socket.remoteAddress || req.ip;
+  logger.info({ ip, endpoint: req.path }, "Get node status requested");
 
   try {
-    const gtid = await getLatestGTID();
-    logger.info({ gtid }, "Latest GTID retrieved");
+    const nodeStatus = await getNodeStatus();
+    logger.info({ nodeStatus }, "Node status retrieved");
 
-    res.json({ success: true, gtid });
+    res.json({ success: true, ...nodeStatus });
 
   } catch (err) {
-    logger.error({ err }, "Failed to retrieve latest GTID");
+    logger.error({ err }, "Failed to retrieve node status");
     res.status(500).json({ error: err.toString() });
   }
 });
 
 // ===== START =====
-app.listen(process.env.PORT, () => {
-  logger.info(`Server running on port ${process.env.PORT}`);
+const PORT = parseInt(process.env.PORT) || 3000;
+app.listen(PORT, '0.0.0.0', () => {
+  logger.info(`Server running on port ${PORT}`);
 });

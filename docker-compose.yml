@@ -1,0 +1,31 @@
+version: '3.8'
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      network: host
+    container_name: mariadb-webhook-app
+    restart: unless-stopped
+    network_mode: "host"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: ${PORT:-7700}
+      DB_HOST: ${DB_HOST:-host.docker.internal}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER:-node_user}
+      DB_PASS: ${DB_PASS:-b87r6hgkfjl32*f0}
+      JWT_SECRET: ${JWT_SECRET:-supersecretkey}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-5m}
+      MY_CNF_PATH: ${MY_CNF_PATH:-/etc/mysql/my.cnf}
+      DB_SERVICE: ${DB_SERVICE:-mariadb}
+      LOG_DIR: ${LOG_DIR:-./logs}
+      IP_WHITELIST_ENABLED: ${IP_WHITELIST_ENABLED:-true}
+      IP_WHITELIST_IPS: ${IP_WHITELIST_IPS:-127.0.0.1,::1}
+    # ports:
+    #   - "${PORT:-7700}:${PORT:-7700}"
+    volumes:
+      - ./logs:/app/logs

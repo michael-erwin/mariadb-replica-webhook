@@ -1,5 +1,5 @@
 {
-  "name": "db-replica-manage",
+  "name": "mariadb-replica-webhook",
   "version": "1.0.0",
   "description": "",
   "license": "ISC",
@@ -7,7 +7,8 @@
   "type": "commonjs",
   "main": "app.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "node app.js"
   },
   "dependencies": {
     "dayjs": "^1.11.20",
